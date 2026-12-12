@@ -1,25 +1,36 @@
 /**
- * Cloudflare Worker: /api/v1/stream/{videoid}
+ * Cloudflare Worker: /api/v1/stream/{videoid}  /api/v1/audio/{videoid}
  *
  * プロバイダを順番に試して、最初に成功した結果を返します。
- *   1. ytdlp     : 別サーバーで動かしている yt-dlp (server.py) を呼ぶ
+ *   1. ytdlp     : 別サーバーで動かしている yt-dlp (backend/server.py) を呼ぶ
  *   2. innertube : Worker から YouTube 内部API(Innertube)を直接呼ぶ
- *   3. custom    : 任意の外部エンドポイント (CUSTOM_PROVIDER_URL) を呼ぶ ※Freemake等を使う場合の差し込み口
+ *   3. freemake  : FREEMAKE_URL の外部エンドポイントを呼ぶ (Freemake 等の差し込み口)
+ *   4. custom    : CUSTOM_PROVIDER_URL の外部エンドポイントを呼ぶ
  *
- * 環境変数 (wrangler.toml / ダッシュボードで設定)
- *   YTDLP_BACKEND       例: https://ytdlp.example.com  (server.py のURL)
+ * 環境変数 (wrangler.toml の [vars] / wrangler secret put で設定)
+ *   YTDLP_BACKEND       例: https://ytdlp.example.com  (server.py のURL)  ※MP3配信にも必須
  *   YTDLP_BACKEND_TOKEN yt-dlpバックエンド用トークン (任意)
- *   CUSTOM_PROVIDER_URL 例: https://example.com/extract?id={id}  ({id} が動画IDに置換される)
- *   API_KEY             設定するとこのAPIに x-api-key ヘッダーが必須になる (任意)
+ *   FREEMAKE_URL        例: https://example.com/freemake?id={id}   ({id} は動画IDに置換)
+ *   CUSTOM_PROVIDER_URL 例: https://example.com/extract?id={id}
+ *   API_KEY             設定するとすべての /api/v1 に x-api-key ヘッダーが必須になる (任意)
  *
- * クエリ:
- *   ?provider=ytdlp|innertube|custom  使うプロバイダを固定
- *   ?redirect=1                       最良の映像+音声一体フォーマットへ302リダイレクト
- *   ?nocache=1                        キャッシュを無視
+ * エンドポイント:
+ *   GET /api/v1/stream/{id}                    全フォーマット + best + hls + mp3 のJSON
+ *   GET /api/v1/stream/{id}?type=hls           HLS(m3u8)候補のみ
+ *   GET /api/v1/stream/{id}?type=hls&redirect=1  最良HLSへ302
+ *   GET /api/v1/stream/{id}?max_height=1080    指定高さ以下で最良を選ぶ (高画質: 省略=上限なし)
+ *   GET /api/v1/stream/{id}?redirect=1         最良の映像+音声へ302
+ *   GET /api/v1/audio/{id}?bitrate=192         MP3を配信 (128|192|320, YTDLP_BACKEND必須)
+ *                                              &download=1 で保存用に添付扱い
+ *
+ * 共通クエリ: provider=ytdlp|innertube|freemake|custom, nocache=1
  */
 
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const CACHE_TTL = 300; // 秒 (ストリームURLは期限付きなので短め)
+const PROVIDER_TIMEOUT_MS = 12000;
+const MP3_TIMEOUT_MS = 180000; // 変換に時間がかかるので長め
+const BITRATES = ["128", "192", "320"];
 
 export default {
   async fetch(request, env, ctx) {
@@ -27,70 +38,156 @@ export default {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
 
     const url = new URL(request.url);
-    const match = url.pathname.match(/^\/api\/v1\/stream\/([^/]+)\/?$/);
-    if (!match) return json({ error: "not_found", usage: "/api/v1/stream/{videoid}" }, 404);
+    const match = url.pathname.match(/^\/api\/v1\/(stream|audio)\/([^/]+)\/?$/);
+    if (!match) {
+      return json(
+        { error: "not_found", usage: ["/api/v1/stream/{videoid}", "/api/v1/audio/{videoid}"] },
+        404
+      );
+    }
 
     if (env.API_KEY && request.headers.get("x-api-key") !== env.API_KEY) {
       return json({ error: "unauthorized" }, 401);
     }
 
-    const id = match[1];
+    const id = match[2];
     if (!VIDEO_ID_RE.test(id)) return json({ error: "invalid_video_id" }, 400);
 
-    const forced = url.searchParams.get("provider");
-    const wantRedirect = url.searchParams.get("redirect") === "1";
-    const noCache = url.searchParams.get("nocache") === "1";
-
-    // キャッシュ
-    const cache = caches.default;
-    const cacheKey = new Request(`https://cache.local/stream/${id}/${forced || "auto"}`);
-    let data = null;
-    if (!noCache) {
-      const hit = await cache.match(cacheKey);
-      if (hit) data = await hit.json();
-    }
-
-    if (!data) {
-      const providers = buildProviders(env, forced);
-      if (providers.length === 0) return json({ error: "no_provider_available" }, 400);
-
-      const errors = [];
-      for (const p of providers) {
-        try {
-          data = await p.fn(id);
-          if (data && data.formats && data.formats.length) {
-            data.provider = p.name;
-            break;
-          }
-          errors.push({ provider: p.name, error: "no_formats" });
-          data = null;
-        } catch (e) {
-          errors.push({ provider: p.name, error: String(e && e.message ? e.message : e) });
-          data = null;
-        }
-      }
-      if (!data) return json({ error: "extract_failed", details: errors }, 502);
-
-      data.best = pickBest(data.formats);
-      ctx.waitUntil(
-        cache.put(
-          cacheKey,
-          new Response(JSON.stringify(data), {
-            headers: { "content-type": "application/json", "cache-control": `max-age=${CACHE_TTL}` },
-          })
-        )
-      );
-    }
-
-    if (wantRedirect) {
-      const target = (data.best && (data.best.muxed || data.best.video)) || null;
-      if (!target) return json({ error: "no_playable_format" }, 404);
-      return withCors(Response.redirect(target.url, 302));
-    }
-
-    return json(data, 200);
+    if (match[1] === "audio") return handleAudio(env, id, url);
+    return handleStream(env, ctx, id, url);
   },
 };
+
+/* ---------------- Stream (JSON / HLS / redirect) ---------------- */
+
+async function handleStream(env, ctx, id, url) {
+  const forced = url.searchParams.get("provider");
+  const type = url.searchParams.get("type") || "video"; // video | hls
+  const wantRedirect = url.searchParams.get("redirect") === "1";
+  const noCache = url.searchParams.get("nocache") === "1";
+  const maxHeight = parseInt(url.searchParams.get("max_height") || "", 10) || null;
+
+  if (type !== "video" && type !== "hls") {
+    return json({ error: "invalid_type", allowed: ["video", "hls"] }, 400);
+  }
+
+  const result = await getStreamData(env, ctx, id, forced, noCache);
+  if (!result.data) return json(result.body, result.status);
+  const data = result.data;
+
+  const hls = data.formats.filter(isHls).sort(byHeightDesc);
+  const best = pickBest(data.formats, { maxHeight });
+
+  if (wantRedirect) {
+    const target = type === "hls" ? hls[0] : best.muxed || best.video;
+    if (!target) return json({ error: "no_playable_format", type }, 404);
+    return withCors(Response.redirect(target.url, 302));
+  }
+
+  if (type === "hls") {
+    if (!hls.length) return json({ error: "no_hls_format", provider: data.provider }, 404);
+    return json(
+      {
+        id: data.id,
+        title: data.title,
+        author: data.author,
+        duration: data.duration,
+        thumbnail: data.thumbnail,
+        provider: data.provider,
+        hls,
+      },
+      200
+    );
+  }
+
+  return json(
+    {
+      ...data,
+      best,
+      hls,
+      maxHeight,
+      mp3: env.YTDLP_BACKEND ? `${url.origin}/api/v1/audio/${id}` : null,
+    },
+    200
+  );
+}
+
+/** プロバイダ結果の取得 (キャッシュ付き)。成功時は { data }、失敗時は { status, body } */
+async function getStreamData(env, ctx, id, forced, noCache) {
+  const cache = caches.default;
+  const cacheKey = new Request(`https://cache.local/stream/${id}/${forced || "auto"}`);
+
+  if (!noCache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return { data: await hit.json() };
+  }
+
+  const providers = buildProviders(env, forced);
+  if (providers.length === 0) {
+    return { status: 400, body: { error: "no_provider_available", forced: forced || null } };
+  }
+
+  const errors = [];
+  for (const p of providers) {
+    try {
+      const data = await p.fn(id);
+      if (data && data.formats && data.formats.length) {
+        data.provider = p.name;
+        ctx.waitUntil(
+          cache.put(
+            cacheKey,
+            new Response(JSON.stringify(data), {
+              headers: {
+                "content-type": "application/json",
+                "cache-control": `max-age=${CACHE_TTL}`,
+              },
+            })
+          )
+        );
+        return { data };
+      }
+      errors.push({ provider: p.name, error: "no_formats" });
+    } catch (e) {
+      errors.push({ provider: p.name, error: String(e && e.message ? e.message : e) });
+    }
+  }
+  return { status: 502, body: { error: "extract_failed", details: errors } };
+}
+
+/* ---------------- Audio (MP3) ---------------- */
+
+async function handleAudio(env, id, url) {
+  if (!env.YTDLP_BACKEND) {
+    return json(
+      {
+        error: "mp3_requires_backend",
+        hint: "YTDLP_BACKEND を設定すると MP3 を配信できます (backend/server.py + ffmpeg)",
+      },
+      501
+    );
+  }
+
+  const req = url.searchParams.get("bitrate");
+  const bitrate = BITRATES.includes(req) ? req : "192";
+  const download = url.searchParams.get("download") === "1";
+
+  let res;
+  try {
+    res = await fetch(`${backendBase(env)}/mp3?id=${id}&bitrate=${bitrate}`, {
+      headers: backendHeaders(env),
+      signal: AbortSignal.timeout(MP3_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return json({ error: "mp3_backend_unreachable", details: String(e) }, 502);
+  }
+  if (!res.ok) return json({ error: "mp3_failed", backend_status: res.status }, 502);
+
+  const h = new Headers();
+  h.set("content-type", "audio/mpeg");
+  h.set("content-disposition", `${download ? "attachment" : "inline"}; filename="${id}-${bitrate}k.mp3"`);
+  h.set("cache-control", "private, max-age=300");
+  return withCors(new Response(res.body, { status: 200, headers: h }));
+}
 
 /* ---------------- Providers ---------------- */
 
@@ -98,15 +195,21 @@ function buildProviders(env, forced) {
   const all = [];
   if (env.YTDLP_BACKEND) all.push({ name: "ytdlp", fn: (id) => viaYtdlp(env, id) });
   all.push({ name: "innertube", fn: (id) => viaInnertube(id) });
-  if (env.CUSTOM_PROVIDER_URL) all.push({ name: "custom", fn: (id) => viaCustom(env, id) });
+  if (env.FREEMAKE_URL) {
+    all.push({ name: "freemake", fn: (id) => viaHttpProvider(env.FREEMAKE_URL, id, "freemake") });
+  }
+  if (env.CUSTOM_PROVIDER_URL) {
+    all.push({ name: "custom", fn: (id) => viaHttpProvider(env.CUSTOM_PROVIDER_URL, id, "custom") });
+  }
   return forced ? all.filter((p) => p.name === forced) : all;
 }
 
 // 1) yt-dlp バックエンド (server.py)
 async function viaYtdlp(env, id) {
-  const headers = {};
-  if (env.YTDLP_BACKEND_TOKEN) headers["authorization"] = `Bearer ${env.YTDLP_BACKEND_TOKEN}`;
-  const res = await fetch(`${env.YTDLP_BACKEND.replace(/\/$/, "")}/extract?id=${id}`, { headers });
+  const res = await fetch(`${backendBase(env)}/extract?id=${id}`, {
+    headers: backendHeaders(env),
+    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS * 2),
+  });
   if (!res.ok) throw new Error(`ytdlp backend HTTP ${res.status}`);
   const info = await res.json(); // yt-dlp -J 相当
   const formats = (info.formats || [])
@@ -163,6 +266,7 @@ async function viaInnertube(id) {
       "x-youtube-client-version": "20.10.38",
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`innertube HTTP ${res.status}`);
   const j = await res.json();
@@ -170,8 +274,10 @@ async function viaInnertube(id) {
   if (status !== "OK") {
     throw new Error(`playability: ${status} ${(j.playabilityStatus && j.playabilityStatus.reason) || ""}`.trim());
   }
+
   const sd = j.streamingData || {};
   const raw = [...(sd.formats || []), ...(sd.adaptiveFormats || [])].filter((f) => f.url); // 署名暗号(cipher)付きは除外
+
   const formats = raw.map((f) => {
     const mime = f.mimeType || "";
     return {
@@ -190,6 +296,26 @@ async function viaInnertube(id) {
       protocol: "https",
     };
   });
+
+  // HLS マニフェスト (ライブ/一部VOD)
+  if (sd.hlsManifestUrl) {
+    formats.push({
+      id: "hls",
+      url: sd.hlsManifestUrl,
+      ext: "m3u8",
+      mime: "application/x-mpegURL",
+      quality: "HLS",
+      width: null,
+      height: null,
+      fps: null,
+      bitrate: null,
+      hasVideo: true,
+      hasAudio: true,
+      contentLength: null,
+      protocol: "m3u8_native",
+    });
+  }
+
   const vd = j.videoDetails || {};
   return {
     id,
@@ -201,24 +327,106 @@ async function viaInnertube(id) {
   };
 }
 
-// 3) 任意の外部プロバイダ
-//    CUSTOM_PROVIDER_URL が次の形のJSONを返す前提:
-//    { title, author, duration, thumbnail, formats:[{id,url,ext,height,hasVideo,hasAudio,...}] }
-async function viaCustom(env, id) {
-  const res = await fetch(env.CUSTOM_PROVIDER_URL.replace("{id}", id));
-  if (!res.ok) throw new Error(`custom provider HTTP ${res.status}`);
+// 3) 任意の外部プロバイダ (FREEMAKE_URL / CUSTOM_PROVIDER_URL 共通)
+//    テンプレートに {id} があればそこに、無ければ ?id= を付けて呼ぶ。
+//    返すJSONは次のどちらでも可:
+//      { title, author, duration, thumbnail, formats:[{url, ext, height|quality, hasVideo, hasAudio, ...}] }
+//      { url, ext, height, ... }  (単一ファイル)
+async function viaHttpProvider(template, id, name) {
+  const endpoint = template.includes("{id}")
+    ? template.replaceAll("{id}", encodeURIComponent(id))
+    : `${template.replace(/\/$/, "")}?id=${encodeURIComponent(id)}`;
+
+  const res = await fetch(endpoint, {
+    headers: { accept: "application/json" },
+    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`${name} HTTP ${res.status}`);
   const j = await res.json();
-  return { id, ...j };
+  return normalizeExternal(j, id);
+}
+
+function normalizeExternal(j, id) {
+  const raw = Array.isArray(j.formats) ? j.formats : j.url || j.downloadUrl || j.link ? [j] : [];
+  const formats = raw
+    .map((f, i) => {
+      const url = f && (f.url || f.downloadUrl || f.link);
+      if (!url) return null;
+      const height = f.height || parseHeight(f.quality || f.qualityLabel || f.format_note);
+      const ext = f.ext || null;
+      const isAudioExt = ["mp3", "m4a", "aac", "opus", "ogg"].includes(ext);
+      return {
+        id: String(f.id ?? f.format_id ?? i),
+        url,
+        ext,
+        mime: f.mime || null,
+        quality: f.quality || f.qualityLabel || (height ? `${height}p` : null),
+        width: f.width || null,
+        height: height || null,
+        fps: f.fps || null,
+        bitrate: f.bitrate || null,
+        hasVideo: f.hasVideo ?? !isAudioExt,
+        hasAudio: f.hasAudio ?? true,
+        contentLength: f.contentLength || null,
+        protocol: f.protocol || (ext === "m3u8" ? "m3u8_native" : "https"),
+      };
+    })
+    .filter(Boolean);
+
+  return {
+    id,
+    title: j.title || null,
+    author: j.author || null,
+    duration: j.duration || null,
+    thumbnail: j.thumbnail || null,
+    formats,
+  };
 }
 
 /* ---------------- Helpers ---------------- */
 
-function pickBest(formats) {
-  const byHeightDesc = (a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0);
-  const muxed = formats.filter((f) => f.hasVideo && f.hasAudio).sort(byHeightDesc)[0] || null;
-  const video = formats.filter((f) => f.hasVideo && !f.hasAudio).sort(byHeightDesc)[0] || null;
-  const audio = formats.filter((f) => !f.hasVideo && f.hasAudio).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] || null;
+function isHls(f) {
+  return /m3u8/i.test(f.protocol || "") || f.ext === "m3u8";
+}
+
+function byHeightDesc(a, b) {
+  return (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0);
+}
+
+function parseHeight(s) {
+  const m = String(s || "").match(/(\d{3,4})p/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * 再生用の最良フォーマットを選ぶ。
+ *  - muxed : 映像+音声一体 (非HLSを優先)
+ *  - video : 映像のみ (高画質用。音声と組み合わせて再生)
+ *  - audio : 音声のみ (ビットレート最大)
+ * maxHeight を指定すると、その高さ以下から選ぶ (高さ不明のものは対象に残す)
+ */
+function pickBest(formats, { maxHeight = null } = {}) {
+  const pool = formats.filter((f) => !maxHeight || !f.height || f.height <= maxHeight);
+  const muxed =
+    pool
+      .filter((f) => f.hasVideo && f.hasAudio)
+      .sort((a, b) => Number(isHls(a)) - Number(isHls(b)) || byHeightDesc(a, b))[0] || null;
+  const video = pool.filter((f) => f.hasVideo && !f.hasAudio && !isHls(f)).sort(byHeightDesc)[0] || null;
+  const audio =
+    formats
+      .filter((f) => !f.hasVideo && f.hasAudio)
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] || null;
   return { muxed, video, audio };
+}
+
+function backendBase(env) {
+  return env.YTDLP_BACKEND.replace(/\/$/, "");
+}
+
+function backendHeaders(env) {
+  const headers = {};
+  if (env.YTDLP_BACKEND_TOKEN) headers["authorization"] = `Bearer ${env.YTDLP_BACKEND_TOKEN}`;
+  return headers;
 }
 
 function json(obj, status = 200) {
@@ -235,5 +443,6 @@ function withCors(res) {
   h.set("access-control-allow-origin", "*");
   h.set("access-control-allow-headers", "content-type, x-api-key");
   h.set("access-control-allow-methods", "GET, OPTIONS");
+  h.set("access-control-expose-headers", "content-type, content-disposition, content-length");
   return new Response(res.body, { status: res.status, headers: h });
 }
