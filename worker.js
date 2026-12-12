@@ -20,8 +20,13 @@
  *   GET /api/v1/stream/{id}?type=hls&redirect=1  最良HLSへ302
  *   GET /api/v1/stream/{id}?max_height=1080    指定高さ以下で最良を選ぶ (高画質: 省略=上限なし)
  *   GET /api/v1/stream/{id}?redirect=1         最良の映像+音声へ302
- *   GET /api/v1/audio/{id}?bitrate=192         MP3を配信 (128|192|320, YTDLP_BACKEND必須)
- *                                              &download=1 で保存用に添付扱い
+ *   GET /api/stream/{id}?type=audio            音声を取得 (/api/v1/... も可)。既定は MP3 (YTDLP_BACKEND必須)
+ *   GET /api/audio/{id}                        同上
+ *     ?bitrate=128|192|320                     MP3のビットレート (既定192)
+ *     ?download=1                              保存用に添付扱い
+ *     ?format=raw                              変換せず最良の音声URL(m4a/webm)をJSONで返す
+ *                                              (YTDLP_BACKEND未設定時も自動でこちら)
+ *     ?format=raw&redirect=1                   その音声URLへ302
  *
  * 共通クエリ: provider=ytdlp|innertube|freemake|custom, nocache=1
  */
@@ -38,10 +43,13 @@ export default {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
 
     const url = new URL(request.url);
-    const match = url.pathname.match(/^\/api\/v1\/(stream|audio)\/([^/]+)\/?$/);
+    const match = url.pathname.match(/^\/api\/(?:v1\/)?(stream|audio)\/([^/]+)\/?$/);
     if (!match) {
       return json(
-        { error: "not_found", usage: ["/api/v1/stream/{videoid}", "/api/v1/audio/{videoid}"] },
+        {
+          error: "not_found",
+          usage: ["/api/stream/{videoid}", "/api/stream/{videoid}?type=audio", "/api/audio/{videoid}"],
+        },
         404
       );
     }
@@ -53,7 +61,10 @@ export default {
     const id = match[2];
     if (!VIDEO_ID_RE.test(id)) return json({ error: "invalid_video_id" }, 400);
 
-    if (match[1] === "audio") return handleAudio(env, id, url);
+    const type = url.searchParams.get("type");
+    if (match[1] === "audio" || type === "audio" || type === "mp3") {
+      return handleAudio(env, ctx, id, url);
+    }
     return handleStream(env, ctx, id, url);
   },
 };
@@ -156,17 +167,25 @@ async function getStreamData(env, ctx, id, forced, noCache) {
 
 /* ---------------- Audio (MP3) ---------------- */
 
-async function handleAudio(env, id, url) {
-  if (!env.YTDLP_BACKEND) {
-    return json(
-      {
-        error: "mp3_requires_backend",
-        hint: "YTDLP_BACKEND を設定すると MP3 を配信できます (backend/server.py + ffmpeg)",
-      },
-      501
+async function handleAudio(env, ctx, id, url) {
+  // format=raw、または YTDLP_BACKEND 未設定のときは、変換せず最良の音声ストリームURLを返す
+  const wantRaw = url.searchParams.get("format") === "raw";
+  if (wantRaw || !env.YTDLP_BACKEND) {
+    const result = await getStreamData(
+      env,
+      ctx,
+      id,
+      url.searchParams.get("provider"),
+      url.searchParams.get("nocache") === "1"
     );
+    if (!result.data) return json(result.body, result.status);
+    const audio = pickBest(result.data.formats).audio;
+    if (!audio) return json({ error: "no_audio_format", provider: result.data.provider }, 404);
+    if (url.searchParams.get("redirect") === "1") return withCors(Response.redirect(audio.url, 302));
+    return json({ id, provider: result.data.provider, title: result.data.title, audio }, 200);
   }
 
+  // MP3 (yt-dlp backend で ffmpeg 変換)
   const req = url.searchParams.get("bitrate");
   const bitrate = BITRATES.includes(req) ? req : "192";
   const download = url.searchParams.get("download") === "1";
