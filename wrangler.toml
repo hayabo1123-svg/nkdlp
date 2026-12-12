@@ -5,6 +5,7 @@ compatibility_date = "2026-11-01"
 # 任意: 非機密の設定はここに書けます
 # [vars]
 # YTDLP_BACKEND = "https://ytdlp.example.com"
+# FREEMAKE_URL = "https://example.com/freemake?id={id}"
 # CUSTOM_PROVIDER_URL = "https://example.com/extract?id={id}"
 
 # 機密(トークン等)は wrangler secret put で設定してください:
