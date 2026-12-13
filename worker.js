@@ -1,47 +1,43 @@
 /**
- * Cloudflare Worker: /api/v1/stream/{videoid}  /api/v1/audio/{videoid}
- *
- * プロバイダを順番に試して、最初に成功した結果を返します。
- *   1. ytdlp     : 別サーバーで動かしている yt-dlp (backend/server.py) を呼ぶ
- *   2. innertube : Worker から YouTube 内部API(Innertube)を直接呼ぶ
- *   3. freemake  : FREEMAKE_URL の外部エンドポイントを呼ぶ (Freemake 等の差し込み口)
- *   4. custom    : CUSTOM_PROVIDER_URL の外部エンドポイントを呼ぶ
- *
- * 環境変数 (wrangler.toml の [vars] / wrangler secret put で設定)
- *   YTDLP_BACKEND       例: https://ytdlp.example.com  (server.py のURL)  ※MP3配信にも必須
- *   YTDLP_BACKEND_TOKEN yt-dlpバックエンド用トークン (任意)
- *   FREEMAKE_URL        例: https://example.com/freemake?id={id}   ({id} は動画IDに置換)
- *   CUSTOM_PROVIDER_URL 例: https://example.com/extract?id={id}
- *   API_KEY             設定するとすべての /api/v1 に x-api-key ヘッダーが必須になる (任意)
+ * Cloudflare Worker
  *
  * エンドポイント:
- *   GET /api/v1/stream/{id}                    全フォーマット + best + hls + mp3 のJSON
- *   GET /api/v1/stream/{id}?type=hls           HLS(m3u8)候補のみ
- *   GET /api/v1/stream/{id}?type=hls&redirect=1  最良HLSへ302
- *   GET /api/v1/stream/{id}?max_height=1080    指定高さ以下で最良を選ぶ (高画質: 省略=上限なし)
- *   GET /api/v1/stream/{id}?redirect=1         最良の映像+音声へ302
- *   GET /api/stream/{id}?type=audio            音声を取得 (/api/v1/... も可)。既定は MP3 (YTDLP_BACKEND必須)
- *   GET /api/audio/{id}                        同上
- *     ?bitrate=128|192|320                     MP3のビットレート (既定192)
- *     ?download=1                              保存用に添付扱い
- *     ?format=raw                              変換せず最良の音声URL(m4a/webm)をJSONで返す
- *                                              (YTDLP_BACKEND未設定時も自動でこちら)
- *     ?format=raw&redirect=1                   その音声URLへ302
- *
- *   GET /api/subtitle/{id}                     字幕トラック一覧 (JSON)
- *   GET /api/subtitle/{id}?lang=ja             指定言語の字幕 (既定は JSON: cues)
- *     ?format=json|vtt|srt|txt                 出力形式 (既定 json)
- *     ?download=1                              保存用に添付扱い
- *   (手動字幕を優先し、無ければ自動生成字幕。/api/v1/subtitle/... も可)
+ *   GET /api/stream/{id}                  映像(stream)と音声(audio)を1つのJSONで返す
+ *   GET /api/stream/{id}?redirect=1       最良の映像(音声一体)へ302
+ *   GET /api/stream/{id}?max_height=1080  指定高さ以下で最良を選ぶ (省略=上限なし)
+ *   GET /api/subtitle/{id}                字幕トラック一覧 (JSON)
+ *   GET /api/subtitle/{id}?lang=ja        指定言語の字幕 (既定は JSON: cues)
+ *     ?format=json|vtt|srt|txt            出力形式 (既定 json)
+ *     ?download=1                         保存用に添付扱い
+ *   (/api/v1/ 付きのパスも可)
  *
  * 共通クエリ: provider=ytdlp|innertube|freemake|custom, nocache=1
+ *
+ * プロバイダは上から順に試し、取得できた時点で終了します。
+ *   1. ytdlp     : 別サーバーで動かしている yt-dlp (backend/server.py)  ※YTDLP_BACKEND
+ *   2. innertube : Worker から YouTube 内部API(Innertube)を直接呼ぶ
+ *   3. freemake  : FREEMAKE_URL の外部エンドポイント
+ *   4. custom    : CUSTOM_PROVIDER_URL の外部エンドポイント
+ *
+ * 字幕は、取得できたプロバイダの中で本文の取得に失敗したら次のトラック・次のプロバイダを試します。
+ *
+ * 環境変数 (wrangler.toml の [vars] / wrangler secret put で設定)
+ *   YTDLP_BACKEND       例: https://ytdlp.example.com
+ *   YTDLP_BACKEND_TOKEN yt-dlpバックエンド用トークン (任意)
+ *   FREEMAKE_URL        例: https://example.com/freemake?id={id}
+ *   CUSTOM_PROVIDER_URL 例: https://example.com/extract?id={id}
+ *   API_KEY             設定するとすべての /api に x-api-key ヘッダーが必須になる (任意)
  */
 
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const CACHE_TTL = 300; // 秒 (ストリームURLは期限付きなので短め)
 const PROVIDER_TIMEOUT_MS = 12000;
-const MP3_TIMEOUT_MS = 180000; // 変換に時間がかかるので長め
-const BITRATES = ["128", "192", "320"];
+const TOTAL_BUDGET_MS = 40000; // 1リクエストで全プロバイダに使ってよい合計時間 (超えたら打ち切る)
+const SUB_TRACK_TRIES = 3; // 1プロバイダ内で本文取得を試す字幕トラックの数
+const SUB_HEADERS = {
+  "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+  "accept-language": "ja,en;q=0.8",
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -49,12 +45,16 @@ export default {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
 
     const url = new URL(request.url);
-    const match = url.pathname.match(/^\/api\/(?:v1\/)?(stream|audio|subtitle)\/([^/]+)\/?$/);
+    const match = url.pathname.match(/^\/api\/(?:v1\/)?(stream|subtitle)\/([^/]+)\/?$/);
     if (!match) {
       return json(
         {
           error: "not_found",
-          usage: ["/api/stream/{videoid}", "/api/stream/{videoid}?type=audio", "/api/audio/{videoid}", "/api/subtitle/{videoid}?lang=ja"],
+          usage: [
+            "/api/stream/{videoid}",
+            "/api/stream/{videoid}?redirect=1",
+            "/api/subtitle/{videoid}?lang=ja",
+          ],
         },
         404
       );
@@ -68,110 +68,57 @@ export default {
     if (!VIDEO_ID_RE.test(id)) return json({ error: "invalid_video_id" }, 400);
 
     if (match[1] === "subtitle") return handleSubtitle(env, ctx, id, url);
-
-    const type = url.searchParams.get("type");
-    if (match[1] === "audio" || type === "audio" || type === "mp3") {
-      return handleAudio(env, ctx, id, url);
-    }
     return handleStream(env, ctx, id, url);
   },
 };
 
-/* ---------------- Stream (JSON / HLS / redirect) ---------------- */
+/* ---------------- Stream (映像 + 音声 / HLS / redirect) ---------------- */
 
 async function handleStream(env, ctx, id, url) {
   const forced = url.searchParams.get("provider");
-  const type = url.searchParams.get("type") || "video"; // video | hls
-  const wantRedirect = url.searchParams.get("redirect") === "1";
   const noCache = url.searchParams.get("nocache") === "1";
+  const wantRedirect = url.searchParams.get("redirect") === "1";
   const maxHeight = parseInt(url.searchParams.get("max_height") || "", 10) || null;
 
-  if (type !== "video" && type !== "hls") {
-    return json({ error: "invalid_type", allowed: ["video", "hls"] }, 400);
-  }
+  const providers = buildProviders(env, forced);
+  if (!providers.length) return json({ error: "no_provider_available", forced: forced || null }, 400);
 
-  const result = await getStreamData(env, ctx, id, forced, noCache);
-  if (!result.data) return json(result.body, result.status);
-  const data = result.data;
+  const budget = newBudget();
+  const errors = [];
+  let data = null;
+  for (const p of providers) {
+    const started = Date.now();
+    try {
+      data = await getProviderData(env, ctx, id, p, budget, noCache);
+      break;
+    } catch (e) {
+      errors.push(providerError(id, p, e, started));
+    }
+  }
+  if (!data) return json({ error: "extract_failed", details: errors }, 502);
 
   const hls = data.formats.filter(isHls).sort(byHeightDesc);
   const best = pickBest(data.formats, { maxHeight });
 
   if (wantRedirect) {
-    const target = type === "hls" ? hls[0] : best.muxed || best.video;
-    if (!target) return json({ error: "no_playable_format", type }, 404);
+    const target = best.muxed || best.video;
+    if (!target) return json({ error: "no_playable_format" }, 404);
     return withCors(Response.redirect(target.url, 302));
-  }
-
-  if (type === "hls") {
-    if (!hls.length) return json({ error: "no_hls_format", provider: data.provider }, 404);
-    return json(
-      {
-        id: data.id,
-        title: data.title,
-        author: data.author,
-        duration: data.duration,
-        thumbnail: data.thumbnail,
-        provider: data.provider,
-        hls,
-      },
-      200
-    );
   }
 
   const { subtitles: _subtitles, ...body } = data; // 字幕はストリームJSONに含めない
   return json(
     {
       ...body,
-      best,
-      hls,
       maxHeight,
-      mp3: env.YTDLP_BACKEND ? `${url.origin}/api/v1/audio/${id}` : null,
+      // stream: 映像。muxed は映像+音声一体、video は映像のみ(高画質DASH・音声は audio と組み合わせる)
+      stream: { muxed: best.muxed, video: best.video, hls: hls[0] || null },
+      // audio: 最良の音声のみ
+      audio: best.audio,
+      hls,
     },
     200
   );
-}
-
-/** プロバイダ結果の取得 (キャッシュ付き)。成功時は { data }、失敗時は { status, body } */
-async function getStreamData(env, ctx, id, forced, noCache) {
-  const cache = caches.default;
-  const cacheKey = new Request(`https://cache.local/stream/${id}/${forced || "auto"}`);
-
-  if (!noCache) {
-    const hit = await cache.match(cacheKey);
-    if (hit) return { data: await hit.json() };
-  }
-
-  const providers = buildProviders(env, forced);
-  if (providers.length === 0) {
-    return { status: 400, body: { error: "no_provider_available", forced: forced || null } };
-  }
-
-  const errors = [];
-  for (const p of providers) {
-    try {
-      const data = await p.fn(id);
-      if (data && data.formats && data.formats.length) {
-        data.provider = p.name;
-        ctx.waitUntil(
-          cache.put(
-            cacheKey,
-            new Response(JSON.stringify(data), {
-              headers: {
-                "content-type": "application/json",
-                "cache-control": `max-age=${CACHE_TTL}`,
-              },
-            })
-          )
-        );
-        return { data };
-      }
-      errors.push({ provider: p.name, error: "no_formats" });
-    } catch (e) {
-      errors.push({ provider: p.name, error: String(e && e.message ? e.message : e) });
-    }
-  }
-  return { status: 502, body: { error: "extract_failed", details: errors } };
 }
 
 /* ---------------- Subtitles ---------------- */
@@ -195,139 +142,160 @@ async function handleSubtitle(env, ctx, id, url) {
     return json({ error: "invalid_format", allowed: SUB_FORMATS }, 400);
   }
 
-  const found = await getSubtitleTracks(env, ctx, id, forced, noCache);
+  const providers = buildProviders(env, forced);
+  if (!providers.length) return json({ error: "no_provider_available", forced: forced || null }, 400);
 
-  // 言語指定なし: 利用可能なトラックの一覧
-  if (!lang) {
-    return json(
-      {
-        id,
-        title: found.title,
-        provider: found.provider,
-        tracks: found.tracks.map((t) => ({ lang: t.lang, name: t.name, auto: t.auto })),
-        errors: found.errors,
-      },
-      200
-    );
+  const budget = newBudget();
+  const errors = [];
+  let sawFailure = false; // 取得処理そのものが失敗した (字幕が単に無い場合とは区別する)
+
+  for (const p of providers) {
+    const started = Date.now();
+    let data;
+    try {
+      data = await getProviderData(env, ctx, id, p, budget, noCache);
+    } catch (e) {
+      sawFailure = true;
+      errors.push(providerError(id, p, e, started));
+      continue;
+    }
+
+    const tracks = data.subtitles || [];
+
+    // 言語指定なし: 最初に字幕を持つプロバイダのトラック一覧
+    if (!lang) {
+      if (tracks.length) {
+        return json(
+          {
+            id,
+            title: data.title || null,
+            provider: p.name,
+            tracks: tracks.map((t) => ({ lang: t.lang, name: t.name, auto: t.auto })),
+            errors,
+          },
+          200
+        );
+      }
+      errors.push({ provider: p.name, error: "no_subtitles" });
+      continue;
+    }
+
+    if (!tracks.length) {
+      errors.push({ provider: p.name, error: "no_subtitles" });
+      continue;
+    }
+
+    const candidates = rankTracks(tracks, lang);
+    if (!candidates.length) {
+      errors.push({
+        provider: p.name,
+        error: "lang_not_found",
+        available: [...new Set(tracks.map((t) => t.lang))],
+      });
+      continue;
+    }
+
+    // 手動字幕 → 自動字幕の順に本文取得を試し、失敗したら次のトラックへ
+    for (const track of candidates.slice(0, SUB_TRACK_TRIES)) {
+      const started2 = Date.now();
+      try {
+        const cues = await fetchCues(track.url, budget);
+        const payload =
+          format === "json"
+            ? JSON.stringify(
+                { id, lang: track.lang, name: track.name, auto: track.auto, provider: p.name, cues },
+                null,
+                2
+              )
+            : renderCues(cues, format);
+        return fileResponse(payload, SUB_MIME[format], `${id}.${track.lang}.${format}`, download);
+      } catch (e) {
+        sawFailure = true;
+        const error = "fetch_failed: " + msgOf(e);
+        console.warn(`[${p.name}] ${id} subtitle ${track.lang}${track.auto ? " (auto)" : ""}: ${error}`);
+        errors.push({
+          provider: p.name,
+          lang: track.lang,
+          auto: track.auto,
+          error,
+          ms: Date.now() - started2,
+        });
+      }
+    }
   }
 
-  if (!found.tracks.length) {
-    return json({ error: "no_subtitles", errors: found.errors }, 404);
-  }
-
-  const track = pickTrack(found.tracks, lang);
-  if (!track) {
-    return json(
-      { error: "lang_not_found", lang, available: [...new Set(found.tracks.map((t) => t.lang))] },
-      404
-    );
-  }
-
-  let cues;
-  try {
-    cues = await fetchCues(track.url);
-  } catch (e) {
-    return json(
-      {
-        error: "subtitle_fetch_failed",
-        provider: found.provider,
-        lang: track.lang,
-        details: String(e && e.message ? e.message : e),
-      },
-      502
-    );
-  }
-
-  const body =
-    format === "json"
-      ? JSON.stringify({ id, lang: track.lang, name: track.name, auto: track.auto, provider: found.provider, cues }, null, 2)
-      : renderCues(cues, format);
-  return fileResponse(body, SUB_MIME[format], `${id}.${track.lang}.${format}`, download);
+  const status = sawFailure ? 502 : 404;
+  if (!lang) return json({ error: "no_subtitles", errors }, status);
+  return json({ error: "subtitle_unavailable", lang, errors }, status);
 }
 
 /**
- * 字幕トラックを持つプロバイダを順に探す (見つかった時点で終了)。
- * 字幕の無いプロバイダや失敗したプロバイダは errors に記録して次へ進む。
+ * 言語を選ぶ順番: 手動 > 自動、完全一致 > 言語コードの前方一致 (en → en-US など)
+ * 候補を優先度順に全部返す (呼び出し側で本文取得に失敗したら次を試す)
  */
-async function getSubtitleTracks(env, ctx, id, forced, noCache) {
-  const cache = caches.default;
-  const cacheKey = new Request(`https://cache.local/subtitles/${id}/${forced || "auto"}`);
-
-  if (!noCache) {
-    const hit = await cache.match(cacheKey);
-    if (hit) return await hit.json();
-  }
-
-  const errors = [];
-  for (const p of buildProviders(env, forced)) {
-    try {
-      const data = await p.fn(id);
-      const tracks = data.subtitles || [];
-      if (tracks.length) {
-        const result = { tracks, provider: p.name, title: data.title || null, errors };
-        ctx.waitUntil(
-          cache.put(
-            cacheKey,
-            new Response(JSON.stringify(result), {
-              headers: { "content-type": "application/json", "cache-control": `max-age=${CACHE_TTL}` },
-            })
-          )
-        );
-        return result;
-      }
-      errors.push({ provider: p.name, error: "no_subtitles" });
-    } catch (e) {
-      errors.push({ provider: p.name, error: String(e && e.message ? e.message : e) });
-    }
-  }
-  return { tracks: [], provider: null, title: null, errors };
-}
-
-/** 言語を選ぶ: 手動 > 自動、完全一致 > 言語コードの前方一致 (en → en-US など) */
-function pickTrack(tracks, lang) {
+function rankTracks(tracks, lang) {
   const want = lang.toLowerCase();
   const base = want.split("-")[0];
-  const same = (t) => t.lang.toLowerCase() === want;
-  const near = (t) => t.lang.toLowerCase().split("-")[0] === base;
-  return (
-    tracks.find((t) => same(t) && !t.auto) ||
-    tracks.find((t) => same(t)) ||
-    tracks.find((t) => near(t) && !t.auto) ||
-    tracks.find((t) => near(t)) ||
-    null
-  );
+  const score = (t) => {
+    const tl = t.lang.toLowerCase();
+    let s;
+    if (tl === want) s = 0;
+    else if (tl.split("-")[0] === base) s = 2;
+    else return null;
+    return s + (t.auto ? 1 : 0);
+  };
+  return tracks
+    .map((t) => ({ t, s: score(t) }))
+    .filter((x) => x.s !== null)
+    .sort((a, b) => a.s - b.s)
+    .map((x) => x.t);
 }
 
 /**
  * 字幕本文を取得して cues [{start, end, text}] にする。
- * 1) YouTube なら json3 形式 (fmt=json3) を試す
- * 2) 空・失敗なら元の URL (srv1/srv3 の XML) を試す
+ * YouTube の場合は json3 → vtt → 元のURL の順に試す (形式や空応答への対策)。
  */
-async function fetchCues(trackUrl) {
-  const attempts = [];
-  const u = new URL(trackUrl);
-  if (u.hostname.endsWith("youtube.com")) {
-    const j = new URL(trackUrl);
-    j.searchParams.set("fmt", "json3");
-    attempts.push({ label: "json3", url: j.toString(), parse: parseJson3 });
+async function fetchCues(trackUrl, budget) {
+  const base = new URL(trackUrl);
+  const variants = [];
+  if (base.hostname.endsWith("youtube.com")) {
+    variants.push({ label: "json3", url: withParam(trackUrl, "fmt", "json3") });
+    variants.push({ label: "vtt", url: withParam(trackUrl, "fmt", "vtt") });
   }
-  attempts.push({ label: "xml", url: trackUrl, parse: parseTimedtextXml });
+  variants.push({ label: "raw", url: trackUrl });
 
   const errors = [];
-  for (const a of attempts) {
+  for (const v of variants) {
     try {
-      const res = await fetch(a.url, { signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
+      const res = await fetch(v.url, {
+        headers: SUB_HEADERS,
+        signal: timeoutSignal(budget, PROVIDER_TIMEOUT_MS),
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
       if (!text.trim()) throw new Error("empty body");
-      const cues = a.parse(text);
+      const cues = parseSubtitleText(text);
       if (cues.length) return fixCues(cues);
       throw new Error("no cues");
     } catch (e) {
-      errors.push(`${a.label}: ${String(e && e.message ? e.message : e)}`);
+      errors.push(`${v.label}: ${msgOf(e)}`);
     }
   }
   throw new Error(errors.join(" | "));
+}
+
+function withParam(u, key, value) {
+  const x = new URL(u);
+  x.searchParams.set(key, value);
+  return x.toString();
+}
+
+/** 本文の先頭を見て形式を判定する (json3 / WebVTT / timedtext XML) */
+function parseSubtitleText(text) {
+  const head = text.trimStart().slice(0, 16);
+  if (head.startsWith("{")) return parseJson3(text);
+  if (head.startsWith("WEBVTT")) return parseVtt(text);
+  return parseTimedtextXml(text);
 }
 
 function parseJson3(text) {
@@ -343,31 +311,51 @@ function parseJson3(text) {
     .filter((c) => c.text);
 }
 
+/** WebVTT (fmt=vtt) を読む */
+function parseVtt(text) {
+  const cues = [];
+  for (const block of text.replace(/\r/g, "").split(/\n\n+/)) {
+    const lines = block.split("\n");
+    const i = lines.findIndex((l) => l.includes("-->"));
+    if (i < 0) continue;
+    const m = lines[i].match(/([\d:.]+)\s+-->\s+([\d:.]+)/);
+    if (!m) continue;
+    const body = decodeEntities(lines.slice(i + 1).join("\n")).trim();
+    if (body) cues.push({ start: parseVttTime(m[1]), end: parseVttTime(m[2]), text: body });
+  }
+  return cues;
+}
+
+function parseVttTime(s) {
+  return s.split(":").reduce((acc, p) => acc * 60 + Number(p), 0);
+}
+
 /** timedtext の XML (srv3: <p t d>, srv1: <text start dur>) を読む */
 function parseTimedtextXml(text) {
-  const decode = (s) =>
-    s
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<[^>]+>/g, "")
-      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'");
-
   const cues = [];
   for (const m of text.matchAll(/<p\s+t="(\d+)"(?:\s+d="(\d+)")?[^>]*>([\s\S]*?)<\/p>/g)) {
     const start = Number(m[1]) / 1000;
-    cues.push({ start, end: start + Number(m[2] || 0) / 1000, text: decode(m[3]).trim() });
+    cues.push({ start, end: start + Number(m[2] || 0) / 1000, text: decodeEntities(m[3]).trim() });
   }
   if (!cues.length) {
     for (const m of text.matchAll(/<text\s+start="([\d.]+)"(?:\s+dur="([\d.]+)")?[^>]*>([\s\S]*?)<\/text>/g)) {
       const start = Number(m[1]);
-      cues.push({ start, end: start + Number(m[2] || 0), text: decode(m[3]).trim() });
+      cues.push({ start, end: start + Number(m[2] || 0), text: decodeEntities(m[3]).trim() });
     }
   }
   return cues.filter((c) => c.text);
+}
+
+function decodeEntities(s) {
+  return s
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
 }
 
 /** 長さ0のキューは次のキューの開始時刻、無ければ2秒として補正 */
@@ -444,71 +432,60 @@ function innertubeSubtitles(j) {
     }));
 }
 
-/* ---------------- Audio (MP3) ---------------- */
-
-async function handleAudio(env, ctx, id, url) {
-  // format=raw、または YTDLP_BACKEND 未設定のときは、変換せず最良の音声ストリームURLを返す
-  const wantRaw = url.searchParams.get("format") === "raw";
-  if (wantRaw || !env.YTDLP_BACKEND) {
-    const result = await getStreamData(
-      env,
-      ctx,
-      id,
-      url.searchParams.get("provider"),
-      url.searchParams.get("nocache") === "1"
-    );
-    if (!result.data) return json(result.body, result.status);
-    const audio = pickBest(result.data.formats).audio;
-    if (!audio) return json({ error: "no_audio_format", provider: result.data.provider }, 404);
-    if (url.searchParams.get("redirect") === "1") return withCors(Response.redirect(audio.url, 302));
-    return json({ id, provider: result.data.provider, title: result.data.title, audio }, 200);
-  }
-
-  // MP3 (yt-dlp backend で ffmpeg 変換)
-  const req = url.searchParams.get("bitrate");
-  const bitrate = BITRATES.includes(req) ? req : "192";
-  const download = url.searchParams.get("download") === "1";
-
-  let res;
-  try {
-    res = await fetch(`${backendBase(env)}/mp3?id=${id}&bitrate=${bitrate}`, {
-      headers: backendHeaders(env),
-      signal: AbortSignal.timeout(MP3_TIMEOUT_MS),
-    });
-  } catch (e) {
-    return json({ error: "mp3_backend_unreachable", details: String(e) }, 502);
-  }
-  if (!res.ok) return json({ error: "mp3_failed", backend_status: res.status }, 502);
-
-  const h = new Headers();
-  h.set("content-type", "audio/mpeg");
-  h.set("content-disposition", `${download ? "attachment" : "inline"}; filename="${id}-${bitrate}k.mp3"`);
-  h.set("cache-control", "private, max-age=300");
-  return withCors(new Response(res.body, { status: 200, headers: h }));
-}
-
 /* ---------------- Providers ---------------- */
 
 function buildProviders(env, forced) {
   const all = [];
-  if (env.YTDLP_BACKEND) all.push({ name: "ytdlp", fn: (id) => viaYtdlp(env, id) });
-  all.push({ name: "innertube", fn: (id) => viaInnertube(id) });
+  if (env.YTDLP_BACKEND) all.push({ name: "ytdlp", fn: (id, b) => viaYtdlp(env, id, b) });
+  all.push({ name: "innertube", fn: (id, b) => viaInnertube(id, b) });
   if (env.FREEMAKE_URL) {
-    all.push({ name: "freemake", fn: (id) => viaHttpProvider(env.FREEMAKE_URL, id, "freemake") });
+    all.push({ name: "freemake", fn: (id, b) => viaHttpProvider(env.FREEMAKE_URL, id, "freemake", b) });
   }
   if (env.CUSTOM_PROVIDER_URL) {
-    all.push({ name: "custom", fn: (id) => viaHttpProvider(env.CUSTOM_PROVIDER_URL, id, "custom") });
+    all.push({ name: "custom", fn: (id, b) => viaHttpProvider(env.CUSTOM_PROVIDER_URL, id, "custom", b) });
   }
   return forced ? all.filter((p) => p.name === forced) : all;
 }
 
+/**
+ * プロバイダの抽出結果を取得 (キャッシュ付き)。
+ * ストリームも字幕も同じ抽出結果を使うので、キャッシュはプロバイダ単位で持つ。
+ * 取得できなければ例外を投げる。
+ */
+async function getProviderData(env, ctx, id, p, budget, noCache) {
+  const cache = caches.default;
+  const key = new Request(`https://cache.local/provider/${p.name}/${id}`);
+
+  if (!noCache) {
+    const hit = await cache.match(key);
+    if (hit) return await hit.json();
+  }
+
+  const data = await p.fn(id, budget);
+  if (!data || !Array.isArray(data.formats) || !data.formats.length) throw new Error("no_formats");
+  data.provider = p.name;
+
+  ctx.waitUntil(
+    cache.put(
+      key,
+      new Response(JSON.stringify(data), {
+        headers: { "content-type": "application/json", "cache-control": `max-age=${CACHE_TTL}` },
+      })
+    )
+  );
+  return data;
+}
+
 // 1) yt-dlp バックエンド (server.py)
-async function viaYtdlp(env, id) {
+async function viaYtdlp(env, id, budget) {
   const res = await fetch(`${backendBase(env)}/extract?id=${id}`, {
     headers: backendHeaders(env),
-    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS * 2),
+    signal: timeoutSignal(budget, PROVIDER_TIMEOUT_MS * 2),
   });
-  if (!res.ok) throw new Error(`ytdlp backend HTTP ${res.status}`);
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => "")).slice(0, 200);
+    throw new Error(`ytdlp backend HTTP ${res.status}${detail ? ` ${detail}` : ""}`);
+  }
   const info = await res.json(); // yt-dlp -J 相当
   const formats = (info.formats || [])
     .filter((f) => f.url && f.protocol !== "mhtml" && !String(f.format_id).startsWith("sb"))
@@ -539,8 +516,7 @@ async function viaYtdlp(env, id) {
 }
 
 // 2) Innertube 直叩き
-//    複数クライアントを順に試す (JS版 NKYS TUBE PRO の playerChain / clients を参考)。
-//    再生可能 (playability OK) な最初の応答を使う。字幕 (captionTracks) もこの応答から取る。
+//    複数クライアントを順に試し、再生可能 (playability OK) な最初の応答を使う。
 const INNERTUBE_CLIENTS = {
   ANDROID: {
     key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
@@ -571,7 +547,7 @@ const INNERTUBE_CHAIN = [
   ["IOS", "2AMB"],
   ["ANDROID", null],
 ];
-// 接続先。JS版と同じく googleapis/youtubei は鍵なし、www.youtube.com は鍵付き
+// 接続先。googleapis/youtubei は鍵なし、www.youtube.com は鍵付き
 const INNERTUBE_HOSTS = [
   { base: "https://youtubei.googleapis.com", keyed: false },
   { base: "https://www.youtube.com", keyed: true },
@@ -579,7 +555,7 @@ const INNERTUBE_HOSTS = [
 const INNERTUBE_TIMEOUT_MS = 6000;
 
 /** クライアント × 接続先を順に試し、playability が OK の最初の応答を返す */
-async function innertubePlayer(id) {
+async function innertubePlayer(id, budget) {
   const errors = [];
   for (const [name, params] of INNERTUBE_CHAIN) {
     const c = INNERTUBE_CLIENTS[name];
@@ -593,8 +569,7 @@ async function innertubePlayer(id) {
 
     for (const host of INNERTUBE_HOSTS) {
       const url =
-        `${host.base}/youtubei/v1/player?prettyPrint=false` +
-        (host.keyed ? `&key=${encodeURIComponent(c.key)}` : "");
+        `${host.base}/youtubei/v1/player?prettyPrint=false` + (host.keyed ? `&key=${encodeURIComponent(c.key)}` : "");
       try {
         const res = await fetch(url, {
           method: "POST",
@@ -605,7 +580,7 @@ async function innertubePlayer(id) {
             "x-youtube-client-version": c.ver,
           },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(INNERTUBE_TIMEOUT_MS),
+          signal: timeoutSignal(budget, INNERTUBE_TIMEOUT_MS),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const j = await res.json();
@@ -616,15 +591,15 @@ async function innertubePlayer(id) {
         }
         return { client: name, json: j };
       } catch (e) {
-        errors.push(`${name}@${new URL(host.base).hostname}: ${String(e && e.message ? e.message : e)}`);
+        errors.push(`${name}@${new URL(host.base).hostname}: ${msgOf(e)}`);
       }
     }
   }
   throw new Error(`innertube: ${errors.join(" | ")}`);
 }
 
-async function viaInnertube(id) {
-  const { client, json: j } = await innertubePlayer(id);
+async function viaInnertube(id, budget) {
+  const { json: j } = await innertubePlayer(id, budget);
   const sd = j.streamingData || {};
   const raw = [...(sd.formats || []), ...(sd.adaptiveFormats || [])].filter((f) => f.url); // 署名暗号(cipher)付きは除外
 
@@ -680,17 +655,14 @@ async function viaInnertube(id) {
 
 // 3) 任意の外部プロバイダ (FREEMAKE_URL / CUSTOM_PROVIDER_URL 共通)
 //    テンプレートに {id} があればそこに、無ければ ?id= を付けて呼ぶ。
-//    返すJSONは次のどちらでも可:
-//      { title, author, duration, thumbnail, formats:[{url, ext, height|quality, hasVideo, hasAudio, ...}] }
-//      { url, ext, height, ... }  (単一ファイル)
-async function viaHttpProvider(template, id, name) {
+async function viaHttpProvider(template, id, name, budget) {
   const endpoint = template.includes("{id}")
     ? template.replaceAll("{id}", encodeURIComponent(id))
     : `${template.replace(/\/$/, "")}?id=${encodeURIComponent(id)}`;
 
   const res = await fetch(endpoint, {
     headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    signal: timeoutSignal(budget, PROVIDER_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`${name} HTTP ${res.status}`);
   const j = await res.json();
@@ -731,10 +703,32 @@ function normalizeExternal(j, id) {
     duration: j.duration || null,
     thumbnail: j.thumbnail || null,
     formats,
+    subtitles: [],
   };
 }
 
 /* ---------------- Helpers ---------------- */
+
+/** 1リクエスト分の合計時間の管理。超えていたら以降の通信を行わない */
+function newBudget() {
+  return { deadline: Date.now() + TOTAL_BUDGET_MS };
+}
+
+function timeoutSignal(budget, ms) {
+  const left = budget.deadline - Date.now();
+  if (left <= 0) throw new Error("time budget exceeded");
+  return AbortSignal.timeout(Math.min(ms, left));
+}
+
+function msgOf(e) {
+  return String(e && e.message ? e.message : e);
+}
+
+function providerError(id, p, e, started) {
+  const error = msgOf(e);
+  console.warn(`[${p.name}] ${id}: ${error}`); // wrangler tail で時間帯ごとの原因を追えるように
+  return { provider: p.name, error, ms: Date.now() - started };
+}
 
 function isHls(f) {
   return /m3u8/i.test(f.protocol || "") || f.ext === "m3u8";
@@ -752,7 +746,7 @@ function parseHeight(s) {
 /**
  * 再生用の最良フォーマットを選ぶ。
  *  - muxed : 映像+音声一体 (非HLSを優先)
- *  - video : 映像のみ (高画質用。音声と組み合わせて再生)
+ *  - video : 映像のみ (高画質用。audio と組み合わせて再生)
  *  - audio : 音声のみ (ビットレート最大)
  * maxHeight を指定すると、その高さ以下から選ぶ (高さ不明のものは対象に残す)
  */
