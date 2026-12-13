@@ -16,8 +16,8 @@
  * プロバイダは上から順に試し、取得できた時点で終了します。
  *   1. ytdlp     : 別サーバーで動かしている yt-dlp (backend/server.py)  ※YTDLP_BACKEND
  *   2. innertube : Worker から YouTube 内部API(Innertube)を直接呼ぶ
- *   3. freemake  : FREEMAKE_URL の外部エンドポイント
- *   4. custom    : CUSTOM_PROVIDER_URL の外部エンドポイント
+ *   3. freemake  : FREEMAKE_URL の外部エンドポイント (下記「外部プロバイダの返すJSON」)
+ *   4. custom    : CUSTOM_PROVIDER_URL の外部エンドポイント (同じ形式)
  *
  * 字幕は、取得できたプロバイダの中で本文の取得に失敗したら次のトラック・次のプロバイダを試します。
  *
@@ -25,7 +25,19 @@
  *   YTDLP_BACKEND       例: https://ytdlp.example.com
  *   YTDLP_BACKEND_TOKEN yt-dlpバックエンド用トークン (任意)
  *   FREEMAKE_URL        例: https://example.com/freemake?id={id}
+ *   FREEMAKE_TOKEN      freemake に送る Bearer トークン (任意)
+ *   CUSTOM_PROVIDER_TOKEN custom に送る Bearer トークン (任意)
  *   CUSTOM_PROVIDER_URL 例: https://example.com/extract?id={id}
+ *
+ * 外部プロバイダの返すJSON (freemake / custom 共通。stream・audio・字幕を1つで返せる):
+ *   {
+ *     title, author, duration, thumbnail,
+ *     formats: [{ url, ext, height|quality, bitrate, hasVideo, hasAudio, ... }],   // もしくは単一の { url, ... }
+ *     subtitles: [
+ *       { lang: "ja", name?, auto?, url }           // URL先の字幕 (VTT / SRT / json3 / timedtext XML)
+ *       { lang: "ja", auto?, cues: [{start,end,text}] } // 本文を直接入れる場合
+ *     ]
+ *   }
  *   API_KEY             設定するとすべての /api に x-api-key ヘッダーが必須になる (任意)
  */
 
@@ -199,7 +211,7 @@ async function handleSubtitle(env, ctx, id, url) {
     for (const track of candidates.slice(0, SUB_TRACK_TRIES)) {
       const started2 = Date.now();
       try {
-        const cues = await fetchCues(track.url, budget);
+        const cues = track.cues ? track.cues : await fetchCues(track.url, budget);
         const payload =
           format === "json"
             ? JSON.stringify(
@@ -294,7 +306,7 @@ function withParam(u, key, value) {
 function parseSubtitleText(text) {
   const head = text.trimStart().slice(0, 16);
   if (head.startsWith("{")) return parseJson3(text);
-  if (head.startsWith("WEBVTT")) return parseVtt(text);
+  if (head.startsWith("WEBVTT") || text.includes("-->")) return parseVtt(text); // VTT と SRT は同じ時刻行で読める
   return parseTimedtextXml(text);
 }
 
@@ -318,7 +330,7 @@ function parseVtt(text) {
     const lines = block.split("\n");
     const i = lines.findIndex((l) => l.includes("-->"));
     if (i < 0) continue;
-    const m = lines[i].match(/([\d:.]+)\s+-->\s+([\d:.]+)/);
+    const m = lines[i].match(/([\d:.,]+)\s+-->\s+([\d:.,]+)/);
     if (!m) continue;
     const body = decodeEntities(lines.slice(i + 1).join("\n")).trim();
     if (body) cues.push({ start: parseVttTime(m[1]), end: parseVttTime(m[2]), text: body });
@@ -327,7 +339,7 @@ function parseVtt(text) {
 }
 
 function parseVttTime(s) {
-  return s.split(":").reduce((acc, p) => acc * 60 + Number(p), 0);
+  return s.replace(",", ".").split(":").reduce((acc, p) => acc * 60 + Number(p), 0);
 }
 
 /** timedtext の XML (srv3: <p t d>, srv1: <text start dur>) を読む */
@@ -439,10 +451,10 @@ function buildProviders(env, forced) {
   if (env.YTDLP_BACKEND) all.push({ name: "ytdlp", fn: (id, b) => viaYtdlp(env, id, b) });
   all.push({ name: "innertube", fn: (id, b) => viaInnertube(id, b) });
   if (env.FREEMAKE_URL) {
-    all.push({ name: "freemake", fn: (id, b) => viaHttpProvider(env.FREEMAKE_URL, id, "freemake", b) });
+    all.push({ name: "freemake", fn: (id, b) => viaHttpProvider(env.FREEMAKE_URL, id, "freemake", b, env.FREEMAKE_TOKEN) });
   }
   if (env.CUSTOM_PROVIDER_URL) {
-    all.push({ name: "custom", fn: (id, b) => viaHttpProvider(env.CUSTOM_PROVIDER_URL, id, "custom", b) });
+    all.push({ name: "custom", fn: (id, b) => viaHttpProvider(env.CUSTOM_PROVIDER_URL, id, "custom", b, env.CUSTOM_PROVIDER_TOKEN) });
   }
   return forced ? all.filter((p) => p.name === forced) : all;
 }
@@ -655,21 +667,27 @@ async function viaInnertube(id, budget) {
 
 // 3) 任意の外部プロバイダ (FREEMAKE_URL / CUSTOM_PROVIDER_URL 共通)
 //    テンプレートに {id} があればそこに、無ければ ?id= を付けて呼ぶ。
-async function viaHttpProvider(template, id, name, budget) {
+async function viaHttpProvider(template, id, name, budget, token) {
   const endpoint = template.includes("{id}")
     ? template.replaceAll("{id}", encodeURIComponent(id))
     : `${template.replace(/\/$/, "")}?id=${encodeURIComponent(id)}`;
 
-  const res = await fetch(endpoint, {
-    headers: { accept: "application/json" },
-    signal: timeoutSignal(budget, PROVIDER_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new Error(`${name} HTTP ${res.status}`);
+  const headers = { accept: "application/json" };
+  if (token) headers["authorization"] = `Bearer ${token}`;
+
+  const res = await fetch(endpoint, { headers, signal: timeoutSignal(budget, PROVIDER_TIMEOUT_MS) });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => "")).slice(0, 200);
+    throw new Error(`${name} HTTP ${res.status}${detail ? ` ${detail}` : ""}`);
+  }
   const j = await res.json();
   return normalizeExternal(j, id);
 }
 
+/** 外部プロバイダの応答を内部形式 (formats + subtitles) に揃える */
 function normalizeExternal(j, id) {
+  if (!j || typeof j !== "object") throw new Error("invalid_response");
+
   const raw = Array.isArray(j.formats) ? j.formats : j.url || j.downloadUrl || j.link ? [j] : [];
   const formats = raw
     .map((f, i) => {
@@ -703,8 +721,32 @@ function normalizeExternal(j, id) {
     duration: j.duration || null,
     thumbnail: j.thumbnail || null,
     formats,
-    subtitles: [],
+    subtitles: normalizeExternalSubtitles(j.subtitles || j.captions),
   };
+}
+
+/** 外部の字幕: URL 付き、または本文 (cues) を直接持つものの両方を受ける */
+function normalizeExternalSubtitles(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((s) => {
+      if (!s || !s.lang) return null;
+      const cues = Array.isArray(s.cues)
+        ? s.cues
+            .filter((c) => c && typeof c.text === "string" && c.text.trim())
+            .map((c) => ({ start: Number(c.start) || 0, end: Number(c.end) || 0, text: c.text.trim() }))
+        : [];
+      const url = s.url || s.downloadUrl || s.link || null;
+      if (!url && !cues.length) return null;
+      return {
+        lang: String(s.lang),
+        name: s.name || String(s.lang),
+        auto: !!s.auto,
+        url,
+        cues: cues.length ? fixCues(cues) : null,
+      };
+    })
+    .filter(Boolean);
 }
 
 /* ---------------- Helpers ---------------- */
