@@ -195,30 +195,30 @@ async function handleSubtitle(env, ctx, id, url) {
     return json({ error: "invalid_format", allowed: SUB_FORMATS }, 400);
   }
 
-  const result = await getStreamData(env, ctx, id, forced, noCache);
-  if (!result.data) return json(result.body, result.status);
-  const data = result.data;
-  const tracks = data.subtitles || [];
+  const found = await getSubtitleTracks(env, ctx, id, forced, noCache);
 
   // 言語指定なし: 利用可能なトラックの一覧
   if (!lang) {
     return json(
       {
         id,
-        title: data.title,
-        provider: data.provider,
-        tracks: tracks.map((t) => ({ lang: t.lang, name: t.name, auto: t.auto })),
+        title: found.title,
+        provider: found.provider,
+        tracks: found.tracks.map((t) => ({ lang: t.lang, name: t.name, auto: t.auto })),
+        errors: found.errors,
       },
       200
     );
   }
 
-  if (!tracks.length) return json({ error: "no_subtitles", provider: data.provider }, 404);
+  if (!found.tracks.length) {
+    return json({ error: "no_subtitles", errors: found.errors }, 404);
+  }
 
-  const track = pickTrack(tracks, lang);
+  const track = pickTrack(found.tracks, lang);
   if (!track) {
     return json(
-      { error: "lang_not_found", lang, available: [...new Set(tracks.map((t) => t.lang))] },
+      { error: "lang_not_found", lang, available: [...new Set(found.tracks.map((t) => t.lang))] },
       404
     );
   }
@@ -227,15 +227,60 @@ async function handleSubtitle(env, ctx, id, url) {
   try {
     cues = await fetchCues(track.url);
   } catch (e) {
-    return json({ error: "subtitle_fetch_failed", details: String(e && e.message ? e.message : e) }, 502);
+    return json(
+      {
+        error: "subtitle_fetch_failed",
+        provider: found.provider,
+        lang: track.lang,
+        details: String(e && e.message ? e.message : e),
+      },
+      502
+    );
   }
-  if (!cues.length) return json({ error: "subtitle_empty", lang: track.lang }, 502);
 
   const body =
     format === "json"
-      ? JSON.stringify({ id, lang: track.lang, name: track.name, auto: track.auto, cues }, null, 2)
+      ? JSON.stringify({ id, lang: track.lang, name: track.name, auto: track.auto, provider: found.provider, cues }, null, 2)
       : renderCues(cues, format);
   return fileResponse(body, SUB_MIME[format], `${id}.${track.lang}.${format}`, download);
+}
+
+/**
+ * 字幕トラックを持つプロバイダを順に探す (見つかった時点で終了)。
+ * 字幕の無いプロバイダや失敗したプロバイダは errors に記録して次へ進む。
+ */
+async function getSubtitleTracks(env, ctx, id, forced, noCache) {
+  const cache = caches.default;
+  const cacheKey = new Request(`https://cache.local/subtitles/${id}/${forced || "auto"}`);
+
+  if (!noCache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return await hit.json();
+  }
+
+  const errors = [];
+  for (const p of buildProviders(env, forced)) {
+    try {
+      const data = await p.fn(id);
+      const tracks = data.subtitles || [];
+      if (tracks.length) {
+        const result = { tracks, provider: p.name, title: data.title || null, errors };
+        ctx.waitUntil(
+          cache.put(
+            cacheKey,
+            new Response(JSON.stringify(result), {
+              headers: { "content-type": "application/json", "cache-control": `max-age=${CACHE_TTL}` },
+            })
+          )
+        );
+        return result;
+      }
+      errors.push({ provider: p.name, error: "no_subtitles" });
+    } catch (e) {
+      errors.push({ provider: p.name, error: String(e && e.message ? e.message : e) });
+    }
+  }
+  return { tracks: [], provider: null, title: null, errors };
 }
 
 /** 言語を選ぶ: 手動 > 自動、完全一致 > 言語コードの前方一致 (en → en-US など) */
@@ -253,18 +298,41 @@ function pickTrack(tracks, lang) {
   );
 }
 
-/** 字幕ファイルを取得して cues [{start, end, text}] に正規化する (YouTube timedtext は json3 で取得) */
+/**
+ * 字幕本文を取得して cues [{start, end, text}] にする。
+ * 1) YouTube なら json3 形式 (fmt=json3) を試す
+ * 2) 空・失敗なら元の URL (srv1/srv3 の XML) を試す
+ */
 async function fetchCues(trackUrl) {
+  const attempts = [];
   const u = new URL(trackUrl);
-  if (u.hostname.endsWith("youtube.com")) u.searchParams.set("fmt", "json3");
+  if (u.hostname.endsWith("youtube.com")) {
+    const j = new URL(trackUrl);
+    j.searchParams.set("fmt", "json3");
+    attempts.push({ label: "json3", url: j.toString(), parse: parseJson3 });
+  }
+  attempts.push({ label: "xml", url: trackUrl, parse: parseTimedtextXml });
 
-  const res = await fetch(u.toString(), { signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
-  if (!res.ok) throw new Error(`timedtext HTTP ${res.status}`);
-  const text = await res.text();
-  if (!text.trim()) throw new Error("empty timedtext response");
+  const errors = [];
+  for (const a of attempts) {
+    try {
+      const res = await fetch(a.url, { signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      if (!text.trim()) throw new Error("empty body");
+      const cues = a.parse(text);
+      if (cues.length) return fixCues(cues);
+      throw new Error("no cues");
+    } catch (e) {
+      errors.push(`${a.label}: ${String(e && e.message ? e.message : e)}`);
+    }
+  }
+  throw new Error(errors.join(" | "));
+}
+
+function parseJson3(text) {
   const j = JSON.parse(text);
-
-  const cues = (j.events || [])
+  return (j.events || [])
     .filter((e) => Array.isArray(e.segs))
     .map((e) => {
       const start = (e.tStartMs || 0) / 1000;
@@ -273,8 +341,37 @@ async function fetchCues(trackUrl) {
       return { start, end, text: body };
     })
     .filter((c) => c.text);
+}
 
-  // 長さ0のキューは次のキューの開始時刻、無ければ2秒として補正
+/** timedtext の XML (srv3: <p t d>, srv1: <text start dur>) を読む */
+function parseTimedtextXml(text) {
+  const decode = (s) =>
+    s
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+
+  const cues = [];
+  for (const m of text.matchAll(/<p\s+t="(\d+)"(?:\s+d="(\d+)")?[^>]*>([\s\S]*?)<\/p>/g)) {
+    const start = Number(m[1]) / 1000;
+    cues.push({ start, end: start + Number(m[2] || 0) / 1000, text: decode(m[3]).trim() });
+  }
+  if (!cues.length) {
+    for (const m of text.matchAll(/<text\s+start="([\d.]+)"(?:\s+dur="([\d.]+)")?[^>]*>([\s\S]*?)<\/text>/g)) {
+      const start = Number(m[1]);
+      cues.push({ start, end: start + Number(m[2] || 0), text: decode(m[3]).trim() });
+    }
+  }
+  return cues.filter((c) => c.text);
+}
+
+/** 長さ0のキューは次のキューの開始時刻、無ければ2秒として補正 */
+function fixCues(cues) {
   for (let i = 0; i < cues.length; i++) {
     if (cues[i].end <= cues[i].start) {
       const nxt = cues[i + 1];
