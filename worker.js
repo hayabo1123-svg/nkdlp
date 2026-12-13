@@ -28,6 +28,12 @@
  *                                              (YTDLP_BACKEND未設定時も自動でこちら)
  *     ?format=raw&redirect=1                   その音声URLへ302
  *
+ *   GET /api/subtitle/{id}                     字幕トラック一覧 (JSON)
+ *   GET /api/subtitle/{id}?lang=ja             指定言語の字幕 (既定は JSON: cues)
+ *     ?format=json|vtt|srt|txt                 出力形式 (既定 json)
+ *     ?download=1                              保存用に添付扱い
+ *   (手動字幕を優先し、無ければ自動生成字幕。/api/v1/subtitle/... も可)
+ *
  * 共通クエリ: provider=ytdlp|innertube|freemake|custom, nocache=1
  */
 
@@ -43,12 +49,12 @@ export default {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
 
     const url = new URL(request.url);
-    const match = url.pathname.match(/^\/api\/(?:v1\/)?(stream|audio)\/([^/]+)\/?$/);
+    const match = url.pathname.match(/^\/api\/(?:v1\/)?(stream|audio|subtitle)\/([^/]+)\/?$/);
     if (!match) {
       return json(
         {
           error: "not_found",
-          usage: ["/api/stream/{videoid}", "/api/stream/{videoid}?type=audio", "/api/audio/{videoid}"],
+          usage: ["/api/stream/{videoid}", "/api/stream/{videoid}?type=audio", "/api/audio/{videoid}", "/api/subtitle/{videoid}?lang=ja"],
         },
         404
       );
@@ -60,6 +66,8 @@ export default {
 
     const id = match[2];
     if (!VIDEO_ID_RE.test(id)) return json({ error: "invalid_video_id" }, 400);
+
+    if (match[1] === "subtitle") return handleSubtitle(env, ctx, id, url);
 
     const type = url.searchParams.get("type");
     if (match[1] === "audio" || type === "audio" || type === "mp3") {
@@ -111,9 +119,10 @@ async function handleStream(env, ctx, id, url) {
     );
   }
 
+  const { subtitles: _subtitles, ...body } = data; // 字幕はストリームJSONに含めない
   return json(
     {
-      ...data,
+      ...body,
       best,
       hls,
       maxHeight,
@@ -163,6 +172,179 @@ async function getStreamData(env, ctx, id, forced, noCache) {
     }
   }
   return { status: 502, body: { error: "extract_failed", details: errors } };
+}
+
+/* ---------------- Subtitles ---------------- */
+
+const SUB_FORMATS = ["json", "vtt", "srt", "txt"];
+const SUB_MIME = {
+  json: "application/json; charset=utf-8",
+  vtt: "text/vtt; charset=utf-8",
+  srt: "application/x-subrip; charset=utf-8",
+  txt: "text/plain; charset=utf-8",
+};
+
+async function handleSubtitle(env, ctx, id, url) {
+  const forced = url.searchParams.get("provider");
+  const noCache = url.searchParams.get("nocache") === "1";
+  const lang = (url.searchParams.get("lang") || "").trim();
+  const format = url.searchParams.get("format") || "json";
+  const download = url.searchParams.get("download") === "1";
+
+  if (!SUB_FORMATS.includes(format)) {
+    return json({ error: "invalid_format", allowed: SUB_FORMATS }, 400);
+  }
+
+  const result = await getStreamData(env, ctx, id, forced, noCache);
+  if (!result.data) return json(result.body, result.status);
+  const data = result.data;
+  const tracks = data.subtitles || [];
+
+  // 言語指定なし: 利用可能なトラックの一覧
+  if (!lang) {
+    return json(
+      {
+        id,
+        title: data.title,
+        provider: data.provider,
+        tracks: tracks.map((t) => ({ lang: t.lang, name: t.name, auto: t.auto })),
+      },
+      200
+    );
+  }
+
+  if (!tracks.length) return json({ error: "no_subtitles", provider: data.provider }, 404);
+
+  const track = pickTrack(tracks, lang);
+  if (!track) {
+    return json(
+      { error: "lang_not_found", lang, available: [...new Set(tracks.map((t) => t.lang))] },
+      404
+    );
+  }
+
+  let cues;
+  try {
+    cues = await fetchCues(track.url);
+  } catch (e) {
+    return json({ error: "subtitle_fetch_failed", details: String(e && e.message ? e.message : e) }, 502);
+  }
+  if (!cues.length) return json({ error: "subtitle_empty", lang: track.lang }, 502);
+
+  const body =
+    format === "json"
+      ? JSON.stringify({ id, lang: track.lang, name: track.name, auto: track.auto, cues }, null, 2)
+      : renderCues(cues, format);
+  return fileResponse(body, SUB_MIME[format], `${id}.${track.lang}.${format}`, download);
+}
+
+/** 言語を選ぶ: 手動 > 自動、完全一致 > 言語コードの前方一致 (en → en-US など) */
+function pickTrack(tracks, lang) {
+  const want = lang.toLowerCase();
+  const base = want.split("-")[0];
+  const same = (t) => t.lang.toLowerCase() === want;
+  const near = (t) => t.lang.toLowerCase().split("-")[0] === base;
+  return (
+    tracks.find((t) => same(t) && !t.auto) ||
+    tracks.find((t) => same(t)) ||
+    tracks.find((t) => near(t) && !t.auto) ||
+    tracks.find((t) => near(t)) ||
+    null
+  );
+}
+
+/** 字幕ファイルを取得して cues [{start, end, text}] に正規化する (YouTube timedtext は json3 で取得) */
+async function fetchCues(trackUrl) {
+  const u = new URL(trackUrl);
+  if (u.hostname.endsWith("youtube.com")) u.searchParams.set("fmt", "json3");
+
+  const res = await fetch(u.toString(), { signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`timedtext HTTP ${res.status}`);
+  const text = await res.text();
+  if (!text.trim()) throw new Error("empty timedtext response");
+  const j = JSON.parse(text);
+
+  const cues = (j.events || [])
+    .filter((e) => Array.isArray(e.segs))
+    .map((e) => {
+      const start = (e.tStartMs || 0) / 1000;
+      const end = ((e.tStartMs || 0) + (e.dDurationMs || 0)) / 1000;
+      const body = e.segs.map((s) => s.utf8 || "").join("").replace(/\n+/g, "\n").trim();
+      return { start, end, text: body };
+    })
+    .filter((c) => c.text);
+
+  // 長さ0のキューは次のキューの開始時刻、無ければ2秒として補正
+  for (let i = 0; i < cues.length; i++) {
+    if (cues[i].end <= cues[i].start) {
+      const nxt = cues[i + 1];
+      cues[i].end = nxt && nxt.start > cues[i].start ? nxt.start : cues[i].start + 2;
+    }
+  }
+  return cues;
+}
+
+function renderCues(cues, format) {
+  if (format === "txt") return cues.map((c) => c.text).join("\n") + "\n";
+  if (format === "vtt") {
+    return (
+      "WEBVTT\n\n" +
+      cues.map((c) => `${toTimestamp(c.start, ".")} --> ${toTimestamp(c.end, ".")}\n${c.text}\n`).join("\n")
+    );
+  }
+  // srt
+  return cues
+    .map((c, i) => `${i + 1}\n${toTimestamp(c.start, ",")} --> ${toTimestamp(c.end, ",")}\n${c.text}\n`)
+    .join("\n");
+}
+
+function toTimestamp(sec, sep) {
+  const ms = Math.max(0, Math.round(sec * 1000));
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  const r = ms % 1000;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}${sep}${String(r).padStart(3, "0")}`;
+}
+
+function fileResponse(body, mime, filename, download) {
+  const h = new Headers();
+  h.set("content-type", mime);
+  h.set(
+    "content-disposition",
+    `${download ? "attachment" : "inline"}; filename="${filename.replace(/[^\w.-]/g, "_")}"`
+  );
+  h.set("cache-control", "public, max-age=300");
+  return withCors(new Response(body, { status: 200, headers: h }));
+}
+
+/** yt-dlp の info.subtitles / automatic_captions から字幕トラックを作る */
+function ytdlpSubtitles(info) {
+  const out = [];
+  const collect = (map, auto) => {
+    for (const [lang, entries] of Object.entries(map || {})) {
+      const list = Array.isArray(entries) ? entries : [];
+      const pick = list.find((e) => e.ext === "json3") || list[0];
+      if (pick && pick.url) out.push({ lang, name: pick.name || lang, auto, url: pick.url });
+    }
+  };
+  collect(info.subtitles, false);
+  collect(info.automatic_captions, true);
+  return out;
+}
+
+/** Innertube の player レスポンスから字幕トラックを作る (kind === "asr" が自動生成) */
+function innertubeSubtitles(j) {
+  const r = j.captions && j.captions.playerCaptionsTracklistRenderer;
+  const tracks = (r && r.captionTracks) || [];
+  return tracks
+    .filter((t) => t.baseUrl)
+    .map((t) => ({
+      lang: t.languageCode,
+      name: (t.name && (t.name.simpleText || (t.name.runs || []).map((x) => x.text).join(""))) || t.languageCode,
+      auto: t.kind === "asr",
+      url: t.baseUrl,
+    }));
 }
 
 /* ---------------- Audio (MP3) ---------------- */
@@ -255,45 +437,97 @@ async function viaYtdlp(env, id) {
     duration: info.duration || null,
     thumbnail: info.thumbnail || null,
     formats,
+    subtitles: ytdlpSubtitles(info),
   };
 }
 
-// 2) Innertube 直叩き (ANDROID クライアント)
-async function viaInnertube(id) {
-  const body = {
-    videoId: id,
-    contentCheckOk: true,
-    racyCheckOk: true,
-    context: {
-      client: {
-        clientName: "ANDROID",
-        clientVersion: "20.10.38",
-        androidSdkVersion: 30,
-        osName: "Android",
-        osVersion: "11",
-        hl: "ja",
-        gl: "JP",
-      },
-    },
-  };
-  const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "user-agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
-      "x-youtube-client-name": "3",
-      "x-youtube-client-version": "20.10.38",
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new Error(`innertube HTTP ${res.status}`);
-  const j = await res.json();
-  const status = j.playabilityStatus && j.playabilityStatus.status;
-  if (status !== "OK") {
-    throw new Error(`playability: ${status} ${(j.playabilityStatus && j.playabilityStatus.reason) || ""}`.trim());
-  }
+// 2) Innertube 直叩き
+//    複数クライアントを順に試す (JS版 NKYS TUBE PRO の playerChain / clients を参考)。
+//    再生可能 (playability OK) な最初の応答を使う。字幕 (captionTracks) もこの応答から取る。
+const INNERTUBE_CLIENTS = {
+  ANDROID: {
+    key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+    ver: "21.26.364",
+    id: "3",
+    ua: "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+    ctx: { clientName: "ANDROID", clientVersion: "21.26.364", androidSdkVersion: 30, osName: "Android", osVersion: "11" },
+  },
+  ANDROID_OLD: {
+    key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+    ver: "20.10.38",
+    id: "3",
+    ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+    ctx: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 30, osName: "Android", osVersion: "11" },
+  },
+  IOS: {
+    key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+    ver: "21.26.3",
+    id: "5",
+    ua: "com.google.ios.youtube/21.26.3 (iPhone17,5; U; CPU iOS 26_0 like Mac OS X)",
+    ctx: { clientName: "IOS", clientVersion: "21.26.3", deviceMake: "Apple", deviceModel: "iPhone17,5", osName: "iOS", osVersion: "26.0.0.23A344" },
+  },
+};
+// [クライアント名, params]。params "2AMB" は JS版 playerChain と同じ
+const INNERTUBE_CHAIN = [
+  ["ANDROID", "2AMB"],
+  ["ANDROID_OLD", "2AMB"],
+  ["IOS", "2AMB"],
+  ["ANDROID", null],
+];
+// 接続先。JS版と同じく googleapis/youtubei は鍵なし、www.youtube.com は鍵付き
+const INNERTUBE_HOSTS = [
+  { base: "https://youtubei.googleapis.com", keyed: false },
+  { base: "https://www.youtube.com", keyed: true },
+];
+const INNERTUBE_TIMEOUT_MS = 6000;
 
+/** クライアント × 接続先を順に試し、playability が OK の最初の応答を返す */
+async function innertubePlayer(id) {
+  const errors = [];
+  for (const [name, params] of INNERTUBE_CHAIN) {
+    const c = INNERTUBE_CLIENTS[name];
+    const body = {
+      context: { client: { ...c.ctx, hl: "ja", gl: "JP" } },
+      videoId: id,
+      contentCheckOk: true,
+      racyCheckOk: true,
+    };
+    if (params) body.params = params;
+
+    for (const host of INNERTUBE_HOSTS) {
+      const url =
+        `${host.base}/youtubei/v1/player?prettyPrint=false` +
+        (host.keyed ? `&key=${encodeURIComponent(c.key)}` : "");
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": c.ua,
+            "x-youtube-client-name": c.id,
+            "x-youtube-client-version": c.ver,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(INNERTUBE_TIMEOUT_MS),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        const status = j.playabilityStatus && j.playabilityStatus.status;
+        if (status !== "OK") {
+          const reason = (j.playabilityStatus && j.playabilityStatus.reason) || "";
+          throw new Error(`playability: ${status} ${reason}`.trim());
+        }
+        return { client: name, json: j };
+      } catch (e) {
+        errors.push(`${name}@${new URL(host.base).hostname}: ${String(e && e.message ? e.message : e)}`);
+      }
+    }
+  }
+  throw new Error(`innertube: ${errors.join(" | ")}`);
+}
+
+async function viaInnertube(id) {
+  const { client, json: j } = await innertubePlayer(id);
   const sd = j.streamingData || {};
   const raw = [...(sd.formats || []), ...(sd.adaptiveFormats || [])].filter((f) => f.url); // 署名暗号(cipher)付きは除外
 
@@ -343,6 +577,7 @@ async function viaInnertube(id) {
     duration: vd.lengthSeconds ? Number(vd.lengthSeconds) : null,
     thumbnail: vd.thumbnail && vd.thumbnail.thumbnails ? vd.thumbnail.thumbnails.slice(-1)[0].url : null,
     formats,
+    subtitles: innertubeSubtitles(j),
   };
 }
 
